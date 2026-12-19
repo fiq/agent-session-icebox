@@ -1,0 +1,963 @@
+#!/usr/bin/env python3
+"""icebox: freeze and thaw AI coding-agent sessions running in tmux.
+
+Finds every running Claude Code, Codex, OpenCode and Goose session, notes the
+tmux window and pane it lives in, its working directory and its session ID,
+and writes a snapshot. Later, `restore` rebuilds the windows and panes and
+resumes each agent in the right directory.
+
+  icebox save                 snapshot now (alias: freeze)
+  icebox restore [SNAPSHOT]   rebuild it (alias: thaw). Inside tmux the
+                              windows are added to your current session;
+                              outside tmux a new session "agents" is made.
+      -s NAME        always build in a new session called NAME
+      --dry-run      print the tmux commands, run nothing
+      --no-attach    build it but don't attach or switch
+      --agents-only  skip windows with no agent in them
+      --force        also resume sessions that are already running
+  icebox list [SNAPSHOT]      show what a snapshot holds
+  icebox snapshots            list saved snapshots
+
+  icebox enable               auto mode: restore when tmux starts, save
+                              every few minutes (edits your tmux.conf)
+      --interval SECS  how often to save (default 300)
+      --no-restore     only auto-save, never auto-restore
+  icebox disable              undo `enable` and stop the background saver
+  icebox status               is auto mode on? what is saved?
+  icebox tmux-conf            print the tmux.conf lines `enable` would add
+                              (for a tmux.conf you manage with Nix etc.)
+
+Snapshots live in $XDG_STATE_HOME/agent-session-icebox (default
+~/.local/state/agent-session-icebox). SNAPSHOT may be a path or a file name
+from `snapshots`; the default is the latest.
+
+Environment:
+  ICEBOX_CLAUDE_ARGS, ICEBOX_CODEX_ARGS, ICEBOX_OPENCODE_ARGS,
+  ICEBOX_GOOSE_ARGS   extra args added to each tool's resume command
+  ICEBOX_CLAUDE_BIN, ICEBOX_CODEX_BIN, ...
+                      program to run for each tool (default: its name)
+  ICEBOX_KEEP         snapshots to keep (default 50)
+  ICEBOX_TMUX         tmux command to use (default "tmux")
+  CLAUDE_CONFIG_DIR, CODEX_HOME, XDG_DATA_HOME are honoured.
+"""
+import argparse
+import datetime as dt
+import fcntl
+import hashlib
+import json
+import os
+import shlex
+import signal
+import sqlite3
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+__version__ = "0.1.0"
+
+HOME = Path.home()
+STATE = Path(os.environ.get("XDG_STATE_HOME") or HOME / ".local/state") / "agent-session-icebox"
+CLAUDE_DIR = Path(os.environ.get("CLAUDE_CONFIG_DIR") or HOME / ".claude")
+CODEX_DIR = Path(os.environ.get("CODEX_HOME") or HOME / ".codex")
+DATA_DIR = Path(os.environ.get("XDG_DATA_HOME") or HOME / ".local/share")
+CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME") or HOME / ".config")
+TMUX_CMD = shlex.split(os.environ.get("ICEBOX_TMUX") or "tmux")
+KEEP = int(os.environ.get("ICEBOX_KEEP") or 50)
+
+SHELLS = {"bash", "zsh", "fish", "sh", "dash", "nu", "ksh", "tcsh"}
+TOOLS = ("claude", "codex", "opencode", "goose")
+BLOCK_START = "# >>> agent-session-icebox >>>"
+BLOCK_END = "# <<< agent-session-icebox <<<"
+RESTORED_FLAG = "@icebox-restored"
+
+
+# ---------------------------------------------------------------- /proc helpers
+
+def proc_children(pid):
+    kids = []
+    try:
+        for t in os.listdir(f"/proc/{pid}/task"):
+            try:
+                kids += [int(x) for x in Path(f"/proc/{pid}/task/{t}/children").read_text().split()]
+            except OSError:
+                pass
+    except OSError:
+        pass
+    return kids
+
+
+def proc_argv(pid):
+    try:
+        return [a for a in Path(f"/proc/{pid}/cmdline").read_bytes().decode(errors="replace").split("\0") if a]
+    except OSError:
+        return []
+
+
+def proc_cwd(pid):
+    try:
+        return os.readlink(f"/proc/{pid}/cwd")
+    except OSError:
+        return None
+
+
+def proc_stat(pid):
+    """Fields after the "(comm)" part of /proc/pid/stat, 0-indexed from state."""
+    try:
+        raw = Path(f"/proc/{pid}/stat").read_text()
+        return raw[raw.rindex(")") + 2:].split()
+    except (OSError, ValueError):
+        return None
+
+
+def proc_start_ms(pid):
+    st = proc_stat(pid)
+    if not st:
+        return 0
+    ticks = int(st[19])  # starttime, in clock ticks since boot
+    with open("/proc/stat") as fh:
+        btime = next(int(l.split()[1]) for l in fh if l.startswith("btime"))
+    return int((btime + ticks / os.sysconf("SC_CLK_TCK")) * 1000)
+
+
+def proc_fds(pid):
+    out = []
+    try:
+        for fd in os.listdir(f"/proc/{pid}/fd"):
+            try:
+                out.append(os.readlink(f"/proc/{pid}/fd/{fd}"))
+            except OSError:
+                pass
+    except OSError:
+        pass
+    return out
+
+
+def tool_from_names(names, argv):
+    """Map process names to an agent, or None. Handles Nix '.foo-wrapped'
+    names and `node /path/to/claude` launchers."""
+    names = list(names)
+    if argv:
+        names.append(os.path.basename(argv[0]))
+        if names[-1] in ("node", "bun") and len(argv) > 1:
+            names.append(os.path.basename(argv[1]))
+    for n in names:
+        n = n.lstrip(".").removesuffix("-wrapped").removesuffix("-wrapp")
+        if n in TOOLS:
+            # Codex's sandbox helper also calls itself codex
+            if n == "codex" and any("sandbox" in a for a in argv[:3]):
+                return None
+            return n
+    return None
+
+
+def tool_of(pid):
+    try:
+        comm = [Path(f"/proc/{pid}/comm").read_text().strip()]
+    except OSError:
+        comm = []
+    return tool_from_names(comm, proc_argv(pid))
+
+
+def find_agent(root):
+    """Shallowest agent process under root (breadth first)."""
+    queue, seen = [root], set()
+    while queue:
+        pid = queue.pop(0)
+        if pid in seen:
+            continue
+        seen.add(pid)
+        t = tool_of(pid)
+        if t:
+            return pid, t
+        queue += proc_children(pid)
+    return None, None
+
+
+def foreground_argv(pane_pid):
+    """Full command line of whatever runs in the pane's foreground."""
+    st = proc_stat(pane_pid)
+    if not st:
+        return []
+    tpgid = int(st[5])
+    if tpgid <= 0:
+        return []
+    # tpgid == pane_pid: the pane runs the program directly, not via a shell
+    return proc_argv(tpgid)
+
+
+# ---------------------------------------------------------- per-tool session ID
+
+def ro_db(path):
+    return sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=2)
+
+
+def claude_session(pid, pane_id=None):
+    """(session_id, cwd, name) from Claude Code's per-process state file.
+    session_id is "skip" for non-interactive runs (e.g. `claude -p`)."""
+    d = CLAUDE_DIR / "sessions"
+    f = d / f"{pid}.json"
+    data = None
+    try:
+        if f.exists():
+            data = json.loads(f.read_text())
+        elif pane_id and d.is_dir():  # fallback: match on tmux pane id
+            for g in d.glob("*.json"):
+                try:
+                    j = json.loads(g.read_text())
+                except (OSError, ValueError):
+                    continue
+                if str(j.get("tmux", "")).endswith("." + pane_id) and Path(f"/proc/{j.get('pid')}").exists():
+                    data = j
+                    break
+    except (OSError, ValueError):
+        data = None
+    if not data:
+        return None, None, None
+    if data.get("kind") not in (None, "interactive"):
+        return "skip", None, None
+    return data.get("sessionId"), data.get("cwd"), data.get("name")
+
+
+def pick_codex_rollout(paths):
+    """Of the rollout files a Codex process has open, the main thread's:
+    source "cli" (not a subagent or guardian), most recently written."""
+    best = None
+    root = str(CODEX_DIR / "sessions") + "/"
+    for p in paths:
+        if not p.startswith(root) or not p.endswith(".jsonl"):
+            continue
+        try:
+            with open(p) as fh:
+                meta = json.loads(fh.readline()).get("payload", {})
+            mtime = os.path.getmtime(p)
+        except (OSError, ValueError):
+            continue
+        if meta.get("source") != "cli":
+            continue
+        if not best or mtime > best[0]:
+            best = (mtime, meta.get("id"), meta.get("cwd"))
+    return (best[1], best[2]) if best else (None, None)
+
+
+def codex_thread_name(sid):
+    idx = CODEX_DIR / "session_index.jsonl"
+    name = None
+    try:
+        for line in idx.read_text().splitlines():
+            try:
+                j = json.loads(line)
+            except ValueError:
+                continue
+            if j.get("id") == sid:
+                name = j.get("thread_name")
+    except OSError:
+        pass
+    return name
+
+
+def codex_session(pid):
+    sid, cwd = pick_codex_rollout(proc_fds(pid))
+    return sid, cwd, codex_thread_name(sid) if sid else None
+
+
+def session_from_argv(argv):
+    for i, a in enumerate(argv):
+        if a in ("-s", "--session") and i + 1 < len(argv):
+            return argv[i + 1]
+        if a.startswith("--session="):
+            return a.split("=", 1)[1]
+    return None
+
+
+def opencode_lookup(cwd, since_ms):
+    """Newest top-level OpenCode session for cwd updated since since_ms."""
+    best = None
+    for db in sorted((DATA_DIR / "opencode").glob("opencode*.db")):
+        try:
+            con = ro_db(db)
+            tables = {r[0] for r in con.execute("select name from sqlite_master where type='table'")}
+            for tbl in ("session_v2", "session"):
+                if tbl not in tables:
+                    continue
+                for sid, title, upd in con.execute(
+                    f"select id, title, time_updated from {tbl} where directory = ? and parent_id is null "
+                    "and time_archived is null and time_updated >= ? order by time_updated desc limit 1",
+                    (cwd, since_ms),
+                ):
+                    if not best or upd > best[2]:
+                        best = (sid, title, upd)
+            con.close()
+        except sqlite3.Error:
+            continue
+    return (best[0], best[1]) if best else (None, None)
+
+
+def opencode_session(pid, cwd):
+    sid = session_from_argv(proc_argv(pid))
+    if sid:
+        return sid, None
+    return opencode_lookup(cwd, proc_start_ms(pid) - 60_000)
+
+
+def goose_lookup(cwd):
+    db = DATA_DIR / "goose/sessions/sessions.db"
+    if not db.exists():
+        return None, None
+    try:
+        con = ro_db(db)
+        row = con.execute(
+            "select id, name from sessions where working_dir = ? and parent_session_id is null "
+            "and archived_at is null order by updated_at desc limit 1",
+            (cwd,),
+        ).fetchone()
+        con.close()
+        return (row[0], row[1]) if row else (None, None)
+    except sqlite3.Error:
+        return None, None
+
+
+def resume_cmd(tool, sid):
+    if tool not in TOOLS:
+        raise ValueError(f"unknown tool {tool}")
+    exe = os.environ.get(f"ICEBOX_{tool.upper()}_BIN") or tool
+    extra = shlex.split(os.environ.get(f"ICEBOX_{tool.upper()}_ARGS", ""))
+    if tool == "claude":
+        args = ["--resume", sid] if sid else ["--continue"]
+    elif tool == "codex":
+        args = ["resume", sid] if sid else ["resume", "--last"]
+    elif tool == "opencode":
+        args = ["-s", sid] if sid else []
+    else:
+        args = ["session", "--resume", "--session-id", sid] if sid else ["session", "--resume"]
+    return shlex.join([exe, *args, *extra])
+
+
+def describe_agent(pid, tool, pane_id=None):
+    cwd = proc_cwd(pid)
+    a = {"tool": tool, "pid": pid, "cwd": cwd, "argv": proc_argv(pid), "session_id": None, "title": None}
+    if tool == "claude":
+        sid, c, name = claude_session(pid, pane_id)
+        if sid == "skip":
+            return None
+        a.update(session_id=sid, title=name, cwd=c or cwd)
+    elif tool == "codex":
+        sid, c, name = codex_session(pid)
+        a.update(session_id=sid, title=name, cwd=c or cwd)
+    elif tool == "opencode":
+        sid, title = opencode_session(pid, cwd)
+        a.update(session_id=sid, title=title)
+    elif tool == "goose":
+        sid, title = goose_lookup(cwd)
+        a.update(session_id=sid, title=title)
+    a["resume"] = resume_cmd(tool, a["session_id"])
+    return a
+
+
+# ------------------------------------------------------------------- capture
+
+def tmux(*args, check=True):
+    r = subprocess.run([*TMUX_CMD, *args], capture_output=True, text=True)
+    if check and r.returncode != 0:
+        raise RuntimeError(f"tmux {' '.join(args)}: {r.stderr.strip()}")
+    return r.stdout
+
+
+def tmux_running():
+    return subprocess.run([*TMUX_CMD, "list-sessions"], capture_output=True).returncode == 0
+
+
+def capture(include_outside=True):
+    seen_pids = set()
+    fmt = "\t".join(["#{session_name}", "#{window_index}", "#{window_name}", "#{window_layout}",
+                     "#{window_active}", "#{pane_index}", "#{pane_id}", "#{pane_pid}",
+                     "#{pane_current_path}", "#{pane_current_command}", "#{pane_active}"])
+    out = tmux("list-panes", "-a", "-F", fmt, check=False)
+    by_win = {}
+    for line in out.splitlines():
+        s, wi, wn, lay, wact, pi, pid_, ppid, path, cmd, pact = line.split("\t")
+        w = by_win.setdefault((s, int(wi)), {"session": s, "index": int(wi), "name": wn, "layout": lay,
+                                              "active": wact == "1", "panes": []})
+        pane = {"index": int(pi), "id": pid_, "cwd": path, "command": cmd, "active": pact == "1",
+                "agent": None, "foreground": None}
+        apid, tool = find_agent(int(ppid))
+        if apid:
+            pane["agent"] = describe_agent(apid, tool, pid_)
+            seen_pids.add(apid)
+            if pane["agent"] and pane["agent"]["cwd"]:
+                pane["cwd"] = pane["agent"]["cwd"]
+        elif cmd not in SHELLS:
+            fg = foreground_argv(int(ppid))
+            if fg and os.path.basename(fg[0]) != "tmux":  # pane still starting up
+                pane["foreground"] = shlex.join(fg)
+        w["panes"].append(pane)
+    windows = [by_win[k] for k in sorted(by_win)]
+
+    # Agents running in a terminal outside tmux: give each its own window.
+    for d in os.listdir("/proc") if include_outside else []:
+        if not d.isdigit() or int(d) in seen_pids:
+            continue
+        pid = int(d)
+        tool = tool_of(pid)
+        if not tool:
+            continue
+        st = proc_stat(pid)
+        if not st or tool_of(int(st[2])):  # a child of another agent
+            continue
+        try:
+            if not os.readlink(f"/proc/{pid}/fd/0").startswith("/dev/pts"):
+                continue  # headless, not interactive
+        except OSError:
+            continue
+        a = describe_agent(pid, tool)
+        if not a:
+            continue
+        seen_pids.add(pid)
+        windows.append({"session": "(outside tmux)", "index": len(windows), "name": tool, "layout": None,
+                        "active": False, "panes": [{"index": 0, "id": None, "cwd": a["cwd"], "command": tool,
+                                                     "active": True, "agent": a, "foreground": None}]})
+    return {"version": 1, "saved_at": dt.datetime.now().isoformat(timespec="seconds"),
+            "host": os.uname().nodename, "windows": windows}
+
+
+def agents_in(snap):
+    return [p["agent"] for w in snap["windows"] for p in w["panes"] if p.get("agent")]
+
+
+def session_keys(snap):
+    return {(a["tool"], a["session_id"]) for a in agents_in(snap) if a.get("session_id")}
+
+
+# ------------------------------------------------------------------ snapshots
+
+def write_snapshot(snap, state=None):
+    """Write a snapshot. "latest" only moves when it holds at least one agent,
+    so saving an empty desktop never hides a good snapshot. Prunes to KEEP."""
+    state = Path(state or STATE)
+    state.mkdir(parents=True, exist_ok=True, mode=0o700)
+    stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    path = state / f"{stamp}.json"
+    n = 1
+    while path.exists():
+        n += 1
+        path = state / f"{stamp}-{n}.json"
+    path.write_text(json.dumps(snap, indent=2))
+    moved = False
+    if agents_in(snap):
+        latest = state / "latest.json"
+        tmp = state / ".latest.tmp"
+        if tmp.is_symlink() or tmp.exists():
+            tmp.unlink()
+        tmp.symlink_to(path.name)
+        os.replace(tmp, latest)
+        moved = True
+    prune(state)
+    return path, moved
+
+
+def snapshot_files(state=None):
+    state = Path(state or STATE)
+    return sorted(state.glob("2*.json")) if state.is_dir() else []
+
+
+def prune(state=None, keep=None):
+    keep = KEEP if keep is None else keep
+    state = Path(state or STATE)
+    latest = (state / "latest.json").resolve() if (state / "latest.json").exists() else None
+    files = snapshot_files(state)
+    for f in files[:max(0, len(files) - keep)]:
+        if f.resolve() != latest:
+            f.unlink()
+
+
+def load(name, state=None):
+    state = Path(state or STATE)
+    if not name:
+        p = state / "latest.json"
+    else:
+        p = Path(name)
+        if not p.exists():
+            p = state / name
+            if not p.exists():
+                p = state / f"{name}.json"
+    if not p.exists():
+        raise FileNotFoundError(f"no snapshot found: {name or p}")
+    return json.loads(p.read_text())
+
+
+def same_content(a, b):
+    """Snapshots equal apart from their timestamp."""
+    strip = lambda s: {k: v for k, v in s.items() if k != "saved_at"}
+    return strip(a) == strip(b)
+
+
+def print_snapshot(snap):
+    print(f"snapshot from {snap['saved_at']} on {snap.get('host')}")
+    for w in snap["windows"]:
+        print(f"\n  [{w['session']}:{w['index']}] {w['name']}  ({len(w['panes'])} pane(s))")
+        for p in w["panes"]:
+            a = p.get("agent")
+            if a:
+                sid = a["session_id"] or "?? (resumes the most recent instead)"
+                title = f"  \"{a['title']}\"" if a.get("title") else ""
+                print(f"    {p['index']}: {a['tool']:<8} {sid}{title}")
+                print(f"       cwd {a['cwd']}")
+            else:
+                extra = f"  (was: {p['foreground']})" if p.get("foreground") else ""
+                print(f"    {p['index']}: shell    {p['cwd']}{extra}")
+    print(f"\n{len(agents_in(snap))} agent session(s), {len(snap['windows'])} window(s)")
+
+
+# -------------------------------------------------------------------- restore
+
+def pane_command(p, shell):
+    """What a restored pane runs: the agent (or a hint), then a normal shell.
+    Runs the user's shell interactively so rc files, PATH and aliases apply,
+    and loads direnv's env for the folder when direnv is in use."""
+    sh = os.path.basename(shell)
+    q = shlex.quote(shell)
+    a = p.get("agent")
+    if a:
+        pre = ""
+        if sh in ("zsh", "bash"):
+            pre = f'command -v direnv >/dev/null && eval "$(direnv export {sh} 2>/dev/null)"; '
+        inner = pre + resume_cmd(a["tool"], a.get("session_id"))
+        return f"{q} -ic {shlex.quote(inner)}; exec {q} -i"
+    if p.get("foreground"):
+        return f"printf '%s\\n' {shlex.quote('was: ' + p['foreground'])}; exec {q} -i"
+    return None
+
+
+def plan_windows(snap, live=frozenset(), agents_only=False, force=False):
+    """Windows to rebuild. Agents whose session is already running become
+    plain shells (unless force); windows left with nothing to do are dropped
+    when agents_only is set."""
+    out = []
+    for w in snap["windows"]:
+        panes = []
+        for p in sorted(w["panes"], key=lambda p: p["index"]):
+            p = dict(p)
+            a = p.get("agent")
+            if a and not force and (a["tool"], a.get("session_id")) in live:
+                p["agent"], p["foreground"] = None, None
+                p["skipped"] = f"{a['tool']} {a['session_id']} is already running"
+            panes.append(p)
+        if agents_only and not any(p.get("agent") for p in panes):
+            continue
+        if not any(p.get("agent") for p in panes) and any(p.get("skipped") for p in panes):
+            continue  # everything here is already running
+        out.append(dict(w, panes=panes))
+    return out
+
+
+def build(windows, sess, here, shell, run):
+    """Create the tmux windows/panes. Returns the first pane of the window that
+    was active when saved (or None)."""
+    active_target = None
+    for wi, w in enumerate(windows):
+        ids = []
+        for pi, p in enumerate(w["panes"]):
+            want = (p.get("agent") or {}).get("cwd") or p.get("cwd")
+            cwd = want if want and os.path.isdir(want) else str(HOME)
+            c = pane_command(p, shell)
+            cmd = [c] if c else []
+            if wi == 0 and pi == 0 and not here:
+                pid_ = run("new-session", "-d", "-P", "-F", "#{pane_id}", "-s", sess, "-n", w["name"],
+                           "-c", cwd, "-x", "250", "-y", "70", *cmd)
+            elif pi == 0:
+                pid_ = run("new-window", "-d", "-P", "-F", "#{pane_id}", "-t", f"{sess}:", "-n", w["name"],
+                           "-c", cwd, *cmd)
+            else:
+                pid_ = run("split-window", "-d", "-P", "-F", "#{pane_id}", "-t", ids[0], "-c", cwd, *cmd)
+                run("select-layout", "-t", ids[0], "tiled")  # keep room for the next split
+            ids.append(pid_)
+        if w.get("layout") and len(ids) > 1:
+            try:
+                run("select-layout", "-t", ids[0], w["layout"])
+            except RuntimeError:
+                pass  # pane count changed: keep tiled
+        run("set-option", "-w", "-t", ids[0], "automatic-rename", "off")
+        for p, pane_id in zip(w["panes"], ids):
+            if p.get("active"):
+                run("select-pane", "-t", pane_id)
+        if w.get("active") and active_target is None:
+            active_target = ids[0]
+    return active_target
+
+
+def live_keys():
+    try:
+        return session_keys(capture())
+    except Exception:
+        return set()
+
+
+def restore(snap, session=None, here_pane=None, dry_run=False, agents_only=False, force=False, quiet=False):
+    """Rebuild snap. With here_pane (a tmux pane id), add windows to that pane's
+    session; otherwise create `session`. Returns (session name, windows, target)."""
+    live = set() if (force or dry_run) else live_keys()
+    windows = plan_windows(snap, live, agents_only, force)
+    if not quiet:
+        for w in windows:
+            for p in w["panes"]:
+                if p.get("skipped"):
+                    print(f"skipping: {p['skipped']}")
+    if not windows:
+        return None, [], None
+
+    def run(*a):
+        if dry_run:
+            print("tmux " + shlex.join(a))
+            return "%DRY"
+        return tmux(*a).strip()
+
+    here = bool(here_pane)
+    if here:
+        sess = tmux("display-message", "-p", "-t", here_pane, "#{session_name}").strip()
+    else:
+        sess = session or "agents"
+        if not dry_run and subprocess.run([*TMUX_CMD, "has-session", "-t", f"={sess}"],
+                                          capture_output=True).returncode == 0:
+            raise RuntimeError(f"tmux session '{sess}' already exists; pick another name with -s")
+    shell = tmux("show-options", "-gv", "default-shell", check=False).strip() or os.environ.get("SHELL", "/bin/sh")
+    target = build(windows, sess, here, shell, run)
+    return sess, windows, target
+
+
+# ----------------------------------------------------------- auto mode (tmux)
+
+def tmux_conf_path():
+    """The tmux.conf tmux will read: XDG location if present, else ~/.tmux.conf."""
+    xdg = CONFIG_DIR / "tmux/tmux.conf"
+    if xdg.exists():
+        return xdg
+    return HOME / ".tmux.conf"
+
+
+def icebox_command():
+    """How tmux should call us. A bare name survives package upgrades (Nix
+    store paths change); fall back to the absolute path if not on PATH."""
+    from shutil import which
+    me = Path(sys.argv[0]).resolve()
+    if me.name.startswith(".") and me.name.endswith("-wrapped"):  # Nix wrapper's inner file
+        me = me.with_name(me.name[1:].removesuffix("-wrapped"))
+    found = which("icebox")
+    if found and Path(found).resolve() == me:
+        return "icebox"
+    if found and "/nix/store/" in str(me):
+        return "icebox"
+    return str(me)
+
+
+def conf_block(interval=300, restore=True):
+    flags = f" --interval {int(interval)}" + ("" if restore else " --no-restore")
+    cmd = f'{shlex.quote(icebox_command())} daemon --socket "#{{socket_path}}"{flags}'
+    return "\n".join([
+        BLOCK_START,
+        "# Added by `icebox enable`. Remove with `icebox disable`.",
+        f"run-shell -b {shlex.quote(cmd)}",
+        BLOCK_END,
+    ]) + "\n"
+
+
+def strip_block(text):
+    out, inside = [], False
+    for line in text.splitlines(keepends=True):
+        if line.strip() == BLOCK_START:
+            inside = True
+            continue
+        if line.strip() == BLOCK_END:
+            inside = False
+            continue
+        if not inside:
+            out.append(line)
+    return "".join(out)
+
+
+def has_block(text):
+    return BLOCK_START in text
+
+
+def conf_writable(path):
+    if path.is_symlink() and "/nix/store/" in os.path.realpath(path):
+        return False
+    if path.exists():
+        return os.access(path, os.W_OK)
+    return os.access(path.parent if path.parent.exists() else HOME, os.W_OK)
+
+
+def daemon_pidfile(socket):
+    key = hashlib.sha1((socket or "default").encode()).hexdigest()[:12]
+    return STATE / f"daemon-{key}.pid"
+
+
+def kill_daemons():
+    n = 0
+    for f in STATE.glob("daemon-*.pid") if STATE.is_dir() else []:
+        try:
+            pid = int(f.read_text().strip())
+            os.kill(pid, signal.SIGTERM)
+            n += 1
+        except (ValueError, OSError):
+            pass
+        f.unlink(missing_ok=True)
+    return n
+
+
+def first_session():
+    out = tmux("list-sessions", "-F", "#{session_created}\t#{session_name}", check=False)
+    rows = sorted(l.split("\t", 1) for l in out.splitlines() if "\t" in l)
+    return rows[0][1] if rows else None
+
+
+def auto_restore_once(wait=30.0):
+    """On a fresh tmux server, restore the latest snapshot into its first
+    session, once. A server option marks it done, so reloading tmux.conf or
+    restarting the daemon does not restore twice."""
+    if tmux("show-options", "-gqv", RESTORED_FLAG, check=False).strip():
+        return False
+    tmux("set-option", "-g", RESTORED_FLAG, "1", check=False)
+    try:
+        snap = load(None)
+    except FileNotFoundError:
+        return False
+    deadline = time.monotonic() + wait
+    sess = first_session()
+    while not sess and time.monotonic() < deadline:
+        time.sleep(0.5)
+        sess = first_session()
+    if not sess:
+        return False
+    pane = tmux("display-message", "-p", "-t", f"{sess}:", "#{pane_id}", check=False).strip()
+    name, windows, _ = restore(snap, here_pane=pane, agents_only=True, quiet=True)
+    if windows:
+        tmux("display-message", f"icebox: restored {len(windows)} window(s)", check=False)
+    return bool(windows)
+
+
+def auto_save():
+    snap = capture()
+    if not agents_in(snap):
+        return None
+    try:
+        if same_content(snap, load(None)):
+            return None
+    except FileNotFoundError:
+        pass
+    return write_snapshot(snap)[0]
+
+
+# ------------------------------------------------------------------- commands
+
+def cmd_save(args):
+    snap = capture()
+    path, moved = write_snapshot(snap)
+    print_snapshot(snap)
+    print(f"saved: {path}")
+    if not moved:
+        print("no agents found, so 'latest' still points at the previous snapshot")
+
+
+def cmd_list(args):
+    try:
+        print_snapshot(load(args.snapshot))
+    except FileNotFoundError as e:
+        sys.exit(str(e))
+
+
+def cmd_snapshots(args):
+    files = snapshot_files()
+    if not files:
+        return print("no snapshots yet")
+    latest = (STATE / "latest.json").resolve() if (STATE / "latest.json").exists() else None
+    for p in files:
+        snap = json.loads(p.read_text())
+        mark = "  <- latest" if p.resolve() == latest else ""
+        print(f"{p.name}  {len(agents_in(snap))} agent(s)  {len(snap['windows'])} window(s){mark}")
+
+
+def cmd_restore(args):
+    try:
+        snap = load(args.snapshot)
+    except FileNotFoundError as e:
+        sys.exit(str(e))
+    # Inside tmux with no -s: add the windows to the session you're in.
+    here_pane = None
+    if not args.session and os.environ.get("TMUX"):
+        here_pane = os.environ.get("TMUX_PANE") or tmux("display-message", "-p", "#{pane_id}").strip()
+    try:
+        sess, windows, target = restore(snap, session=args.session, here_pane=here_pane,
+                                        dry_run=args.dry_run, agents_only=args.agents_only, force=args.force)
+    except RuntimeError as e:
+        sys.exit(str(e))
+    if not windows:
+        return print("nothing to restore")
+    if args.dry_run:
+        return
+    if here_pane:
+        return print(f"added {len(windows)} window(s) to tmux session '{sess}'")
+    if target:
+        tmux("select-window", "-t", target, check=False)
+    if args.no_attach:
+        return print(f"restored into tmux session '{sess}'")
+    if os.environ.get("TMUX"):
+        os.execvp(TMUX_CMD[0], [*TMUX_CMD, "switch-client", "-t", sess])
+    os.execvp(TMUX_CMD[0], [*TMUX_CMD, "attach", "-t", sess])
+
+
+def cmd_daemon(args):
+    """Started by tmux (run-shell -b). Restores once, then saves every
+    --interval seconds until the tmux server goes away."""
+    global TMUX_CMD
+    if args.socket:
+        TMUX_CMD = [TMUX_CMD[0], "-S", args.socket]
+    STATE.mkdir(parents=True, exist_ok=True, mode=0o700)
+    pidfile = daemon_pidfile(args.socket)
+    lock = open(pidfile, "a+")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return  # already running for this server
+    lock.seek(0)
+    lock.truncate()
+    lock.write(str(os.getpid()))
+    lock.flush()
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    # tmux shows a run-shell job's output in the active pane; log to a file instead.
+    log = open(STATE / "daemon.log", "a", buffering=1)
+    os.dup2(log.fileno(), 1)
+    os.dup2(log.fileno(), 2)
+    try:
+        if not args.no_restore:
+            auto_restore_once()
+        else:
+            tmux("set-option", "-g", RESTORED_FLAG, "1", check=False)
+        while True:
+            if not tmux_running():
+                break
+            try:
+                auto_save()
+            except Exception as e:  # keep going; one bad capture shouldn't stop saving
+                print(f"icebox daemon: save failed: {e}", file=sys.stderr)
+            if args.once:
+                break
+            time.sleep(args.interval)
+    finally:
+        try:
+            if pidfile.read_text().strip() == str(os.getpid()):
+                pidfile.unlink()
+        except OSError:
+            pass
+
+
+def cmd_enable(args):
+    conf = tmux_conf_path()
+    block = conf_block(args.interval, not args.no_restore)
+    if not conf_writable(conf):
+        print(f"{conf} is not writable (managed by Nix or similar).")
+        print("Add these lines to your tmux config instead:\n")
+        print(block)
+        return
+    text = conf.read_text() if conf.exists() else ""
+    new = strip_block(text)
+    if new and not new.endswith("\n"):
+        new += "\n"
+    new += ("\n" if new else "") + block
+    conf.parent.mkdir(parents=True, exist_ok=True)
+    conf.write_text(new)
+    print(f"auto mode on: added icebox lines to {conf}")
+    # Start saving now on a running server, without restoring into it.
+    if tmux_running():
+        tmux("set-option", "-g", RESTORED_FLAG, "1", check=False)
+        flags = f" --interval {int(args.interval)} --no-restore"
+        cmd = f'{shlex.quote(icebox_command())} daemon --socket "#{{socket_path}}"{flags}'
+        tmux("run-shell", "-b", cmd, check=False)
+        print("background saver started for the running tmux server")
+    if not args.no_restore:
+        print("next time tmux starts, your latest snapshot is restored into its first session")
+
+
+def cmd_disable(args):
+    conf = tmux_conf_path()
+    if conf.exists() and has_block(conf.read_text()):
+        if conf_writable(conf):
+            conf.write_text(strip_block(conf.read_text()))
+            print(f"auto mode off: removed icebox lines from {conf}")
+        else:
+            print(f"{conf} is not writable; remove the agent-session-icebox lines from your tmux config")
+    else:
+        print(f"no icebox lines in {conf}")
+    n = kill_daemons()
+    if n:
+        print(f"stopped {n} background saver(s)")
+
+
+def cmd_status(args):
+    conf = tmux_conf_path()
+    on = conf.exists() and has_block(conf.read_text())
+    print(f"auto mode:  {'on' if on else 'off'}  ({conf})")
+    running = []
+    for f in STATE.glob("daemon-*.pid") if STATE.is_dir() else []:
+        try:
+            pid = int(f.read_text().strip())
+            os.kill(pid, 0)
+            running.append(pid)
+        except (ValueError, OSError):
+            pass
+    print(f"saver:      {'running (pid ' + ', '.join(map(str, running)) + ')' if running else 'not running'}")
+    try:
+        snap = load(None)
+        print(f"latest:     {snap['saved_at']}, {len(agents_in(snap))} agent(s), {len(snap['windows'])} window(s)")
+    except FileNotFoundError:
+        print("latest:     no snapshot yet")
+    print(f"snapshots:  {STATE}")
+
+
+def cmd_tmux_conf(args):
+    print(conf_block(args.interval, not args.no_restore), end="")
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="icebox", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("save", aliases=["freeze"], help="snapshot running agent sessions").set_defaults(fn=cmd_save)
+
+    p = sub.add_parser("restore", aliases=["thaw"], help="rebuild a snapshot in tmux")
+    p.add_argument("snapshot", nargs="?")
+    p.add_argument("-s", "--session", help="build in a new tmux session with this name")
+    p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--no-attach", action="store_true")
+    p.add_argument("--agents-only", action="store_true", help="skip windows with no agent in them")
+    p.add_argument("--force", action="store_true", help="also resume sessions that are already running")
+    p.set_defaults(fn=cmd_restore)
+
+    p = sub.add_parser("list", help="show a snapshot")
+    p.add_argument("snapshot", nargs="?")
+    p.set_defaults(fn=cmd_list)
+    sub.add_parser("snapshots", help="list saved snapshots").set_defaults(fn=cmd_snapshots)
+
+    for name, fn, hlp in (("enable", cmd_enable, "auto save and restore via tmux.conf"),
+                          ("tmux-conf", cmd_tmux_conf, "print the tmux.conf lines for auto mode")):
+        p = sub.add_parser(name, help=hlp)
+        p.add_argument("--interval", type=int, default=300, help="seconds between saves (default 300)")
+        p.add_argument("--no-restore", action="store_true", help="only auto-save")
+        p.set_defaults(fn=fn)
+    sub.add_parser("disable", help="turn auto mode off").set_defaults(fn=cmd_disable)
+    sub.add_parser("status", help="show auto mode and latest snapshot").set_defaults(fn=cmd_status)
+
+    p = sub.add_parser("daemon", help=argparse.SUPPRESS)
+    p.add_argument("--socket")
+    p.add_argument("--interval", type=int, default=300)
+    p.add_argument("--no-restore", action="store_true")
+    p.add_argument("--once", action="store_true")
+    p.set_defaults(fn=cmd_daemon)
+
+    args = ap.parse_args(argv)
+    args.fn(args)
+
+
+if __name__ == "__main__":
+    main()
